@@ -163,7 +163,20 @@ fn parse_card_config(spot: &Spot) -> Result<CardConfig, String> {
 
 /// Maps a single `line` token (`x`, `bNN`, `c`, `r`, `f`) to an index into
 /// `available_actions` at the current node.
-fn resolve_token(token: &str, available: &[Action]) -> Result<usize, SolveError> {
+///
+/// `pot` is the actual pot (`PostFlopGame::current_pot()`) at the node these
+/// `available` actions were fetched from, and `prev_amount` is the amount
+/// already committed by the player *not* to act (i.e. what a `Call` here
+/// would match - `0` if nobody has bet yet this round). Both are required to
+/// correctly interpret `bNN`'s "NN% of pot" against `Bet`/`Raise`/`AllIn`
+/// chip amounts instead of guessing from array position (see
+/// `bet_size_pct`/`raise_increment_pct`).
+fn resolve_token(
+    token: &str,
+    available: &[Action],
+    pot: i32,
+    prev_amount: i32,
+) -> Result<usize, SolveError> {
     match token {
         "x" => available
             .iter()
@@ -188,32 +201,28 @@ fn resolve_token(token: &str, available: &[Action]) -> Result<usize, SolveError>
                 .ok_or_else(|| SolveError::UnplayableLine("no raise action available".to_string()))
         }
         _ if token.starts_with('b') => {
-            // bNN: NN is a target percent-of-pot; pick the closest Bet/Raise,
-            // or AllIn if NN implies "shove" (>= 100 and no smaller bet fits
-            // better). Since tree_config_version=1 offers at most two non-allin
-            // sizes per street, "closest" is unambiguous in practice.
+            // bNN: NN is a target percent-of-pot; pick the Bet/Raise/AllIn
+            // whose *actual* percent-of-pot (derived from its chip amount
+            // and the live pot at this node, not its rank/index among
+            // `available`) is closest to NN.
             let target: f64 = token[1..]
                 .parse()
                 .map_err(|_| SolveError::UnplayableLine(format!("bad bet token '{token}'")))?;
 
             let mut best: Option<(usize, f64)> = None;
             for (i, action) in available.iter().enumerate() {
-                let amount = match action {
-                    Action::Bet(a) | Action::Raise(a) => Some(*a as f64),
-                    Action::AllIn(a) => Some(*a as f64),
+                let pct = match action {
+                    Action::Bet(amount) => Some(bet_size_pct(*amount, pot)),
+                    Action::Raise(amount) => Some(raise_increment_pct(*amount, prev_amount, pot)),
+                    Action::AllIn(amount) if prev_amount > 0 => {
+                        Some(raise_increment_pct(*amount, prev_amount, pot))
+                    }
+                    Action::AllIn(amount) => Some(bet_size_pct(*amount, pot)),
                     _ => None,
                 };
-                if let Some(amount) = amount {
-                    // amount is a chip amount; convert to "percent of a
-                    // reference pot" is not directly recoverable here without
-                    // the live pot, so we compare by rank order instead: the
-                    // available non-check/call/fold actions are already
-                    // sorted ascending by the library, so nth-smallest maps
-                    // to nth-smallest requested percent among {33, 66, 100+}.
-                    let _ = amount;
-                    let rank = i as f64;
-                    let dist = (target - rank * 33.0).abs();
-                    if best.map(|(_, d)| dist < d).unwrap_or(true) {
+                if let Some(pct) = pct {
+                    let dist = (target - pct).abs();
+                    if best.map(|(_, d): (usize, f64)| dist < d).unwrap_or(true) {
                         best = Some((i, dist));
                     }
                 }
@@ -228,6 +237,15 @@ fn resolve_token(token: &str, available: &[Action]) -> Result<usize, SolveError>
     }
 }
 
+/// The amount already committed by the player who is *not* to act at the
+/// current node - i.e. what a `Call` would match, `0` if nobody has bet yet
+/// this betting round. Used to interpret `Raise`'s stored amount (a new
+/// total contribution, not an increment) as a percent-of-pot raise size.
+fn prev_amount_to_call(game: &PostFlopGame) -> i32 {
+    let [oop, ip] = game.total_bet_amount();
+    oop.max(ip)
+}
+
 /// Walks `line` from the tree root, returning `Ok(())` once `game`'s current
 /// node is the node addressed by the line.
 fn apply_line(game: &mut PostFlopGame, line: &str) -> Result<(), SolveError> {
@@ -236,7 +254,9 @@ fn apply_line(game: &mut PostFlopGame, line: &str) -> Result<(), SolveError> {
     }
     for token in line.split('-') {
         let available = game.available_actions();
-        let idx = resolve_token(token, &available)?;
+        let pot = game.current_pot();
+        let prev_amount = prev_amount_to_call(game);
+        let idx = resolve_token(token, &available, pot, prev_amount)?;
         game.play(idx);
     }
     Ok(())
@@ -244,28 +264,51 @@ fn apply_line(game: &mut PostFlopGame, line: &str) -> Result<(), SolveError> {
 
 /// Converts the acting player's `available_actions()` into contract action
 /// labels aligned to array order, e.g. `["check", "bet_66", "allin"]`.
-fn action_labels(actions: &[Action], starting_pot: i32) -> Vec<String> {
+///
+/// `pot` and `prev_amount` must be the actual pot-relative reference at the
+/// *node being labeled* (`PostFlopGame::current_pot()` / the amount a Call
+/// would match there), not the tree's fixed root `starting_pot` - percentages
+/// are always relative to the real pot at the node the requested `line`
+/// walks to, which differs from the root pot for any non-empty `line`.
+fn action_labels(actions: &[Action], pot: i32, prev_amount: i32) -> Vec<String> {
     actions
         .iter()
         .map(|a| match a {
             Action::Check => "check".to_string(),
             Action::Call => "call".to_string(),
             Action::Fold => "fold".to_string(),
-            Action::Bet(amount) => bet_label(*amount, starting_pot),
-            Action::Raise(amount) => format!("raise_{}", raise_pct(*amount, starting_pot)),
+            Action::Bet(amount) => {
+                format!("bet_{}", bet_size_pct(*amount, pot).round() as i64)
+            }
+            Action::Raise(amount) => {
+                let pct = raise_increment_pct(*amount, prev_amount, pot).round() as i64;
+                format!("raise_{pct}")
+            }
             Action::AllIn(_) => "allin".to_string(),
             other => format!("{other:?}").to_lowercase(),
         })
         .collect()
 }
 
-fn bet_label(amount: i32, starting_pot: i32) -> String {
-    let pct = (amount as f64 / starting_pot as f64 * 100.0).round() as i64;
-    format!("bet_{pct}")
+/// Percent-of-pot for a `Bet`/`AllIn`-at-a-check-fronted-node action: the
+/// full chip amount is the bet, sized against the live pot at this node.
+/// Returns the raw (unrounded) percentage; round only when formatting.
+fn bet_size_pct(amount: i32, pot: i32) -> f64 {
+    amount as f64 / pot as f64 * 100.0
 }
 
-fn raise_pct(amount: i32, starting_pot: i32) -> i64 {
-    (amount as f64 / starting_pot as f64 * 100.0).round() as i64
+/// Percent-of-pot for a `Raise` (or an `AllIn` played over an existing bet):
+/// `amount` is the player's new *total* contribution, so the raise's actual
+/// size is the increment over `prev_amount` (what a Call would have cost),
+/// and that increment is sized against the pot *including* the call
+/// (`pot`, which already accounts for the opponent's bet - see
+/// `PostFlopGame::current_pot`'s doc comment). This matches the library's
+/// own raise-sizing convention (`ActionTree::push_actions`:
+/// `amount = prev_amount + (pot * ratio).round()` for `BetSize::PotRelative`
+/// raises). Returns the raw (unrounded) percentage; round only when
+/// formatting.
+fn raise_increment_pct(amount: i32, prev_amount: i32, pot: i32) -> f64 {
+    (amount - prev_amount) as f64 / pot as f64 * 100.0
 }
 
 /// Solves a `Spot`, enforcing the ADR-003 memory budget.
@@ -322,7 +365,12 @@ pub fn solve_spot(spot: &Spot, key: &str, mem_budget_bytes: u64) -> Result<Solut
     let player = game.current_player();
     let available = game.available_actions();
     let starting_pot = game.tree_config().starting_pot;
-    let actions = action_labels(&available, starting_pot);
+    // The pot/prev_amount at the *node the line walks to*, not the tree's
+    // fixed root pot - see `action_labels`'s doc comment. For an empty
+    // `line`, this node is the root, so `node_pot == starting_pot`.
+    let node_pot = game.current_pot();
+    let node_prev_amount = prev_amount_to_call(&game);
+    let actions = action_labels(&available, node_pot, node_prev_amount);
     let num_actions = available.len();
 
     let combos = game.private_cards(player);
@@ -440,5 +488,155 @@ mod tests {
         let s = spot("Kd7c2s9h", "c", 100);
         let err = solve_spot(&s, "test-key", 4 * 1024 * 1024 * 1024).unwrap_err();
         assert!(matches!(err, SolveError::UnplayableLine(_)));
+    }
+
+    // --- Regression tests for pot-relative bet/raise sizing (findings 1 & 3) ---
+    //
+    // These are pure unit tests against `resolve_token`/`bet_size_pct`/
+    // `raise_increment_pct` with synthetic `Action` slices - no `PostFlopGame`
+    // needed, so they run in microseconds instead of requiring a real (slow)
+    // flop-rooted CFR solve. The full pipeline (tree -> apply_line ->
+    // action_labels, wired through `PostFlopGame::current_pot()`) is also
+    // exercised end-to-end by `raise_label_reflects_actual_node_pot_not_root`
+    // below using a fast turn-rooted spot.
+
+    #[test]
+    fn bet_size_pct_is_relative_to_the_given_pot_not_a_fixed_constant() {
+        // A 66-chip bet into a 200-chip pot is 33%, but the same 66-chip bet
+        // into a 464-chip pot (e.g. after the pot grew walking down a non-
+        // empty line) is only ~14%. `bet_size_pct` must reflect whichever
+        // pot it's told about, not a fixed reference.
+        assert_eq!(bet_size_pct(66, 200).round() as i64, 33);
+        assert_eq!(bet_size_pct(66, 464).round() as i64, 14);
+    }
+
+    #[test]
+    fn raise_increment_pct_uses_the_increment_over_prev_amount_not_the_raw_total() {
+        // Raise(343) over a prior bet of 66, facing a pot of 332 (the true
+        // node-relative pot from the review's reproduction: starting_pot=200
+        // plus both players' committed chips 66+66=132) - the raise's actual
+        // size is the 277-chip increment over the 66 already in, i.e. ~83%
+        // of the 332 pot it's sized against. This is the exact scenario from
+        // finding 1: with the old code (`raise_pct(343, 200)` = 172%), the
+        // label would say "raise_172", wildly different from the true
+        // pot-relative size.
+        let pct = raise_increment_pct(343, 66, 332);
+        assert!(
+            (pct - 83.4).abs() < 1.0,
+            "expected ~83% (277/332), got {pct}%"
+        );
+    }
+
+    #[test]
+    fn resolve_token_bet_picks_by_actual_pot_percent_not_array_rank() {
+        // Reproduces finding 3 exactly: available_actions() = [Check,
+        // Bet(66), Bet(132), AllIn(2000)] against a 200-chip pot (this is
+        // the real ADR-003 flop menu {33%, 66%, allin} - Bet(66) is the 33%-
+        // of-pot bet, Bet(132) is the 66%-of-pot bet). The old rank*33
+        // heuristic picked whichever action's *array index* happened to
+        // multiply out close to the target, regardless of its real percent
+        // (e.g. for "b66" it computed rank 2's dist as |66 - 2*33| = 0 and
+        // picked Bet(132) purely by coincidence of both being 66 - this
+        // asserts the actual chip-amount-derived percent is what's used, by
+        // checking both a case where the coincidence would have given the
+        // same answer and one where it plainly would not).
+        let available = [
+            Action::Check,
+            Action::Bet(66),
+            Action::Bet(132),
+            Action::AllIn(2000),
+        ];
+        let idx = resolve_token("b33", &available, 200, 0).unwrap();
+        assert_eq!(
+            idx, 1,
+            "b33 must resolve to Bet(66) (66/200 = 33% of pot), not by array rank"
+        );
+
+        let idx = resolve_token("b66", &available, 200, 0).unwrap();
+        assert_eq!(
+            idx, 2,
+            "b66 must resolve to Bet(132) (132/200 = 66% of pot)"
+        );
+    }
+
+    #[test]
+    fn resolve_token_raise_picks_by_increment_over_prev_amount() {
+        // Facing a bet of 66 into a pot of 332 (200 + 66 + 66, matching the
+        // review's reproduction), Raise(343) is a ~83% raise (277/332). A
+        // caller asking for "b83" should resolve to the raise, not
+        // accidentally match against Call or Fold (which carry no percent).
+        let available = [Action::Fold, Action::Call, Action::Raise(343)];
+        let idx = resolve_token("b83", &available, 332, 66).unwrap();
+        assert_eq!(idx, 2, "b83 must resolve to the Raise action");
+    }
+
+    #[test]
+    fn resolve_token_distinguishes_actions_the_old_index_times_33_heuristic_could_not() {
+        // A shape the review specifically calls out: Fold/Call preceding
+        // two or more bet/raise options such that rank*33 doesn't line up
+        // with the true percent. Here a facing-a-bet node offers a small
+        // raise and a much larger (near-shove) raise; asking for the small
+        // one must not accidentally resolve to the large one just because
+        // of array position.
+        let available = [
+            Action::Fold,
+            Action::Call,
+            Action::Raise(200), // prev_amount=100, pot=400 -> (200-100)/400 = 25%
+            Action::Raise(500), // (500-100)/400 = 100%
+        ];
+        let idx = resolve_token("b25", &available, 400, 100).unwrap();
+        assert_eq!(idx, 2, "b25 must resolve to the smaller raise");
+
+        let idx = resolve_token("b100", &available, 400, 100).unwrap();
+        assert_eq!(idx, 3, "b100 must resolve to the larger raise");
+    }
+
+    #[test]
+    fn action_labels_use_the_given_node_pot_not_a_fixed_constant() {
+        // Direct test of finding 1: the same Bet(66)/Raise(343) actions
+        // produce different labels depending on the pot they're labeled
+        // against - proving the label is derived from the passed-in `pot`,
+        // not a fixed root `starting_pot` baked into the function.
+        let actions = [Action::Bet(66)];
+        assert_eq!(action_labels(&actions, 200, 0), vec!["bet_33"]);
+        assert_eq!(action_labels(&actions, 464, 0), vec!["bet_14"]);
+
+        let raise_actions = [Action::Raise(343)];
+        assert_eq!(
+            action_labels(&raise_actions, 332, 66),
+            vec!["raise_83"],
+            "labeled against the true node pot (332), matching the review's ~64.7%-of-pot \
+             finding once expressed as a raise-increment percent"
+        );
+    }
+
+    #[test]
+    fn raise_label_reflects_actual_node_pot_not_root() {
+        // End-to-end regression for finding 1, using the review's exact
+        // repro shape (line "x-b66" landing on the responder's raise
+        // decision) but on a fast turn-rooted spot so this stays well under
+        // the cargo-test time budget. Confirms the full solve_spot pipeline
+        // (apply_line -> action_labels) is wired through the real node pot,
+        // not `tree_config().starting_pot`.
+        //
+        // Expected math for this exact tree (turn menu is {66%, allin},
+        // raise size 2.6x the previous bet): root pot 200 -> IP bets 66% of
+        // it = Bet(132) -> facing that bet, the node pot is
+        // 200 + 0 (OOP's committed) + 132 (IP's committed) = 332, and the
+        // raise size is round(132 * 2.6) = 343, i.e. Raise(343). The raise's
+        // actual increment over the 132 already in is 211 chips, which is
+        // 211/332 = 63.55% =: "raise_64" once rounded. The old buggy code
+        // would have reported `raise_pct(343, 200)` = round(343/200*100) =
+        // "raise_172" instead - a completely different (and wrong) number.
+        let s = spot("Kd7c2s9h", "x-b66", 100);
+        let solution = solve_spot(&s, "test-key", 4 * 1024 * 1024 * 1024)
+            .expect("turn-rooted x-b66 line should resolve to a real decision node");
+
+        assert_eq!(
+            solution.actions,
+            vec!["fold", "call", "raise_64"],
+            "raise label must reflect the true node-relative pot (raise_64), not the buggy \
+             root-relative figure (raise_172)"
+        );
     }
 }

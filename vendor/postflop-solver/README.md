@@ -3,10 +3,11 @@
 > [!NOTE]
 > **This is felt-solver's vendored fork** of `b-inary/postflop-solver`,
 > pinned to upstream commit `9d1509fe5077d019825f833eed04b16d342dfda1`
-> (2023-10-01, the last commit before development was suspended). Two small,
-> behavior-preserving patches were applied on top so it builds on a current
-> Rust toolchain; see the top-level felt-solver README's "Vendored solver
-> library" section for the full rationale. In short:
+> (2023-10-01, the last commit before development was suspended). Three
+> small, behavior-preserving/additive patches were applied on top so it
+> builds on a current Rust toolchain and exposes what felt-solver needs; see
+> the top-level felt-solver README's "Vendored solver library" section for
+> the full rationale. In short:
 >
 > 1. **Dropped the `bincode` feature entirely** (removed from `Cargo.toml`,
 >    plus the now-dead `#[cfg(feature = "bincode")]` code paths and the
@@ -21,11 +22,20 @@
 >    are now deny-by-default. No behavior change (`MutexLike::lock()`
 >    performs no actual locking; the borrow's lifetime is not tied to the
 >    temporary guard).
+> 3. **Added a public `PostFlopGame::current_pot()` method**
+>    (`src/game/interpreter.rs`), returning `starting_pot` plus both
+>    players' total committed chips (`total_bet_amount()`) at the *current*
+>    node - i.e. the actual pot the acting player is facing, as opposed to
+>    the existing `tree_config().starting_pot`, which is fixed at the tree's
+>    root. Purely additive (new public method; no existing method's
+>    behavior changed). Needed because felt-solver's `bNN` line-token
+>    resolution and bet/raise action labels must be sized against the real
+>    pot at the node a `Spot`'s `line` walks to, not the root pot.
 >
 > Also removed: `examples/file_io.rs` (bincode-only) and 6 harmless
 > `mismatched_lifetime_syntaxes` lint warnings (`cargo fix`'d, not upstream
 > behavior). All 40 upstream tests (37 unit + kuhn + leduc + leduc_compressed)
-> and 13 doc-tests still pass unmodified.
+> and 13 doc-tests still pass unmodified (re-verified after patch 3).
 
 > [!IMPORTANT]
 > **As of October 2023, I have started developing a poker solver as a business and have decided to suspend development of this open-source project. See [this issue] for more information.**

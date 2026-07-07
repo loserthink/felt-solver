@@ -55,15 +55,15 @@ async fn post_solve(
 
     let key = solve_key(&spot);
 
-    if let Some(entry) = state.queue.store().get(&key).await {
+    // Atomic check-then-reserve: `get_or_reserve` returns the existing entry
+    // (cache hit or already in flight) under a single lock acquisition, or
+    // reserves the key as `Pending(Queued)` and returns `None` to mark this
+    // request as the one responsible for enqueuing. This closes the race
+    // where two concurrent requests for the same brand-new Spot could both
+    // observe a miss and both enqueue (and double-solve) the same key.
+    if let Some(entry) = state.queue.store().get_or_reserve(&key).await {
         return Ok(entry_to_response(&key, entry));
     }
-
-    state
-        .queue
-        .store()
-        .set(key.clone(), CacheEntry::Pending(EntryStatus::Queued))
-        .await;
 
     if state.queue.enqueue(key.clone(), spot).await.is_err() {
         return Err(ApiError::internal("solve queue is full".to_string()));

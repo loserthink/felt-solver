@@ -53,8 +53,8 @@ or later** (full text in [`LICENSE`](LICENSE)), inherited from
   in one auditable place, and matches how the AGPL "make source available"
   obligation is most directly satisfied (the modified source *is* checked in
   here). No floating branches: the vendored code is exactly upstream's pinned
-  commit plus the two documented patches below.
-- **Patches applied** (both behavior-preserving; full detail in
+  commit plus the three documented patches below.
+- **Patches applied** (all behavior-preserving/additive; full detail in
   [`vendor/postflop-solver/README.md`](vendor/postflop-solver/README.md)):
   1. Dropped the `bincode` feature (on-disk persistence) entirely. v1 has no
      persistence requirement, and the floating `bincode 2.0.x` resolution no
@@ -63,7 +63,16 @@ or later** (full text in [`LICENSE`](LICENSE)), inherited from
   2. Wrapped three raw-pointer field accesses in explicit `&(...)` in
      `src/action_tree.rs`, per rustc's suggested fix for a now-deny-by-default
      lint. No behavior change.
-  3. (Housekeeping, not required for the build to succeed) Removed the
+  3. Added a public `PostFlopGame::current_pot()` accessor (`src/game/interpreter.rs`)
+     returning the actual pot at the game's *current* node
+     (`starting_pot + total_bet_amount().sum()`), as opposed to the existing
+     `tree_config().starting_pot`, which is fixed at the tree's root and does
+     not reflect any betting done while walking to a non-root node via
+     `play`. Purely additive (new public method, no existing behavior
+     changed); added because felt-solver's own bet/raise sizing labels
+     (`solve.rs`) need the true node-relative pot, not the root pot, to
+     report correct percent-of-pot bet/raise labels for non-empty `line`s.
+  4. (Housekeeping, not required for the build to succeed) Removed the
      bincode-only `examples/file_io.rs` and applied `cargo fix` for 6
      `mismatched_lifetime_syntaxes` warnings. All upstream tests still pass.
 - The vendored crate is intentionally **excluded** from this repo's Cargo

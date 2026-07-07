@@ -852,6 +852,38 @@ impl PostFlopGame {
         self.total_bet_amount
     }
 
+    /// Returns the actual pot size at the current node: `starting_pot`
+    /// (`TreeConfig::starting_pot`) plus the total amount each player has
+    /// committed on the path from the root to this node
+    /// (`total_bet_amount()`, summed over both players).
+    ///
+    /// This correctly reflects an unmatched bet the current player is
+    /// facing (e.g. right after an opponent's bet/raise, before a
+    /// call/fold/raise decision is made), unlike doubling a single player's
+    /// committed amount, which assumes both players' contributions are
+    /// already equal. Matches the pot-sizing formula used internally when
+    /// building bet/raise action menus (`ActionTree::push_actions`:
+    /// `pot = starting_pot + 2 * (node.amount + to_call)`, where `node.amount`
+    /// is the already-matched portion and `to_call` is the unmatched
+    /// portion the current player owes - the sum of both players' total bet
+    /// amounts captures both terms without needing to know which player is
+    /// "ahead").
+    ///
+    /// This is distinct from `tree_config().starting_pot`, which is the
+    /// fixed pot size at the tree's root and does not reflect any betting
+    /// that has occurred while walking to the current node via [`play`].
+    ///
+    /// [`play`]: #method.play
+    #[inline]
+    pub fn current_pot(&self) -> i32 {
+        if self.state <= State::Uninitialized {
+            panic!("Game is not successfully initialized");
+        }
+
+        let [oop, ip] = self.total_bet_amount();
+        self.tree_config.starting_pot + oop + ip
+    }
+
     /// Locks the strategy of the current node.
     ///
     /// The `strategy` argument must be a slice of the length of `#(actions) * #(private hands)`.
