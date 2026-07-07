@@ -1,0 +1,23 @@
+[package]
+name = "felt-solver"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Public AGPL-3.0 postflop GTO solve HTTP service (Felt master plan §4.7)."
+publish = false
+
+[dependencies]
+postflop-solver = { path = "../../vendor/postflop-solver" }
+
+async-trait = "0.1"
+axum = { version = "0.7", features = ["json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

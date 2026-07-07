@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/felt-solver",
+]
+exclude = [
+    "vendor/postflop-solver",
+]
+
+# The vendored fork (vendor/postflop-solver) is deliberately NOT a workspace
+# member: `cargo clippy -p felt-solver -D warnings` (our CI lint gate) would
+# otherwise also lint upstream's own code as if it were ours. Excluding it
+# makes it build like a normal external path dependency (its own Cargo.lock,
+# its own lint posture) while still being a local path in `[dependencies]`.
+# See vendor/postflop-solver/README.md for the two patches applied on top of
+# the pinned upstream commit.
+
+# `postflop-solver`'s CFR loop is numerically heavy; at debug opt-level (0) a
+# single solve iteration is roughly 50-100x slower than release, which blows
+# past the "cargo test stays under ~2 minutes" target even for the small
+# turn-rooted integration spot (see tests/integration.rs doc comment). Give
+# *test* builds (only) release-like codegen while leaving normal `cargo
+# build`/`cargo run` dev-loop speed untouched.
+[profile.test]
+opt-level = 3
+
+[profile.test.package.postflop-solver]
+opt-level = 3
