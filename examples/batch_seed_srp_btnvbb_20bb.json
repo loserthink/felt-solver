@@ -1,0 +1,202 @@
+[
+  {
+    "label": "srp-btnvbb-20bb-flop-01-Qc2h5d",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "Qc2h5d",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-02-4cQcJs",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "4cQcJs",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-03-2c3d5c",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "2c3d5c",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-04-TdKs5s",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "TdKs5s",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-05-JhAcAd",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "JhAcAd",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-06-Ks7h4d",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "Ks7h4d",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-07-Ah3c8c",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "Ah3c8c",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-08-7hJhAc",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "7hJhAc",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-09-KsTc8c",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "KsTc8c",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-10-ThQhJd",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "ThQhJd",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-11-Kc2dAh",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "Kc2dAh",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-12-3d3s6s",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "3d3s6s",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-13-Qh4h7d",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "Qh4h7d",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-14-QhKcJd",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "QhKcJd",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-15-Td4s8h",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "Td4s8h",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-16-QdQhAc",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "QdQhAc",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-17-5cAh8h",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "5cAh8h",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-18-3dJh5s",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "3dJh5s",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-19-8s4h4d",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "8s4h4d",
+    "line": "",
+    "tree_config_version": 1
+  },
+  {
+    "label": "srp-btnvbb-20bb-flop-20-KhKsJs",
+    "variant": "NLHE",
+    "pot_type": "srp",
+    "position_pair": "BTNvBB",
+    "stack_bucket_bb": 20,
+    "board": "KhKsJs",
+    "line": "",
+    "tree_config_version": 1
+  }
+]

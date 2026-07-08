@@ -39,6 +39,18 @@ pub trait SolutionStore: Send + Sync {
     /// callers from both observing a miss and both enqueuing the same new
     /// key (see `routes::post_solve`).
     async fn get_or_reserve(&self, key: &str) -> Option<CacheEntry>;
+
+    /// Releases a `Pending(Queued)` reservation previously made by
+    /// `get_or_reserve`, e.g. because the caller failed to actually enqueue
+    /// the job (bounded queue full/closed). Removes the entry entirely so a
+    /// later `get_or_reserve` for the same key observes a brand-new key again
+    /// (`None`) and can retry the reserve-then-enqueue sequence.
+    ///
+    /// Only removes the entry if it is still exactly `Pending(Queued)` - if
+    /// it has since moved on (e.g. a different path already set it to
+    /// `Solving`/`Done`/`Failed`), this is a no-op, so we never clobber state
+    /// that raced ahead of the failed caller.
+    async fn release_reservation(&self, key: &str);
 }
 
 #[derive(Default)]
@@ -66,6 +78,16 @@ impl SolutionStore for InMemorySolutionStore {
         }
         guard.insert(key.to_string(), CacheEntry::Pending(EntryStatus::Queued));
         None
+    }
+
+    async fn release_reservation(&self, key: &str) {
+        let mut guard = self.inner.write().await;
+        if matches!(
+            guard.get(key),
+            Some(CacheEntry::Pending(EntryStatus::Queued))
+        ) {
+            guard.remove(key);
+        }
     }
 }
 
@@ -135,10 +157,26 @@ impl SolveQueue {
     }
 
     /// Enqueues a spot for solving. Returns `Err(())` if the bounded queue is
-    /// full (caller should surface this as a 503 or similar; not exercised in
-    /// v1's small test scope but wired for correctness).
+    /// full or closed (caller should surface this as a 503 or similar).
+    ///
+    /// Uses a non-blocking `try_send` (rather than `send().await`) so "queue
+    /// full" is an immediate, catchable error instead of blocking the caller
+    /// indefinitely. On failure, releases any `Pending(Queued)` reservation
+    /// held for `key` (see `SolutionStore::release_reservation`) - otherwise
+    /// a key reserved by `get_or_reserve` but never actually enqueued would be
+    /// wedged at `Pending(Queued)` forever, since no worker would ever pick
+    /// it up and no retry could re-reserve it.
     pub async fn enqueue(&self, key: String, spot: Spot) -> Result<(), ()> {
-        self.sender.send(Job { key, spot }).await.map_err(|_| ())
+        match self.sender.try_send(Job {
+            key: key.clone(),
+            spot,
+        }) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                self.store.release_reservation(&key).await;
+                Err(())
+            }
+        }
     }
 }
 
@@ -213,5 +251,111 @@ mod tests {
 
         let result = store.get_or_reserve("k").await;
         assert!(matches!(result, Some(CacheEntry::Failed(msg)) if msg == "boom"));
+    }
+
+    fn test_spot() -> Spot {
+        Spot {
+            variant: "NLHE".to_string(),
+            pot_type: "srp".to_string(),
+            position_pair: "BTNvBB".to_string(),
+            stack_bucket_bb: 100,
+            board: "Kd7c2s".to_string(),
+            line: "".to_string(),
+            tree_config_version: 1,
+        }
+    }
+
+    /// Repro for the ledgered wedge (cache.rs enqueue): reserve a key (as
+    /// `post_solve` does via `get_or_reserve`), then attempt to enqueue it
+    /// against a bounded queue that is completely full, so `enqueue` fails.
+    /// Before the fix, the reservation (`Pending(Queued)`) was left in the
+    /// store forever: no worker will ever pick up a job that was never
+    /// enqueued, and a caller retrying later would see the stale
+    /// `Pending(Queued)` via `get_or_reserve` and believe a solve is already
+    /// in flight, instead of being told "you're responsible for enqueuing
+    /// this key" again.
+    ///
+    /// We build the `SolveQueue` directly (bypassing `spawn`, which always
+    /// starts workers that would drain the channel) with a capacity-1 channel
+    /// whose receiver is never polled. The channel is first filled to
+    /// capacity with an unrelated job, so the *second* `enqueue` (for the key
+    /// under test) has no room and no parked receiver, and fails
+    /// deterministically regardless of scheduling.
+    #[tokio::test]
+    async fn enqueue_failure_on_a_full_queue_releases_the_reservation() {
+        let store: Arc<dyn SolutionStore> = Arc::new(InMemorySolutionStore::default());
+        let (sender, _receiver) = mpsc::channel::<Job>(1);
+        let queue = SolveQueue {
+            store: store.clone(),
+            sender,
+        };
+
+        // Fill the one and only queue slot with an unrelated job; nothing
+        // ever drains `_receiver`, so the channel is now permanently full.
+        queue
+            .enqueue("filler-key".to_string(), test_spot())
+            .await
+            .expect("first enqueue fills the only slot and must succeed");
+
+        let key = "wedge-key".to_string();
+
+        // Reserve the key first, exactly as `post_solve` does via
+        // `get_or_reserve` before calling `enqueue`.
+        assert!(store.get_or_reserve(&key).await.is_none());
+
+        let result = queue.enqueue(key.clone(), test_spot()).await;
+        assert!(
+            result.is_err(),
+            "enqueue on a full/unpolled bounded queue must fail"
+        );
+
+        let entry = store.get(&key).await;
+        assert!(
+            entry.is_none(),
+            "enqueue failure must release the Pending(Queued) reservation so a retry \
+             re-reserves and re-enqueues instead of wedging forever (found {entry:?})"
+        );
+    }
+
+    /// A stronger form of the same repro: after the failed enqueue releases
+    /// the reservation, a subsequent `get_or_reserve` for the same key must
+    /// again return `None` (i.e. behave exactly like a brand-new key),
+    /// proving the retry path actually recovers rather than just clearing
+    /// the entry into some other stuck state.
+    #[tokio::test]
+    async fn after_enqueue_failure_a_retry_can_re_reserve_and_succeed() {
+        let store: Arc<dyn SolutionStore> = Arc::new(InMemorySolutionStore::default());
+        let (sender, _receiver) = mpsc::channel::<Job>(1);
+        let queue = SolveQueue {
+            store: store.clone(),
+            sender,
+        };
+        queue
+            .enqueue("filler-key".to_string(), test_spot())
+            .await
+            .expect("first enqueue fills the only slot and must succeed");
+
+        let key = "wedge-key-retry".to_string();
+        assert!(store.get_or_reserve(&key).await.is_none());
+        assert!(queue.enqueue(key.clone(), test_spot()).await.is_err());
+
+        // Retry: get_or_reserve must again say "you're responsible" (None),
+        // not "already queued" (Some(Pending(Queued))).
+        let retry = store.get_or_reserve(&key).await;
+        assert!(
+            retry.is_none(),
+            "after a released reservation, retrying get_or_reserve must again return None, \
+             got {retry:?}"
+        );
+
+        // And now enqueueing against a real, working queue succeeds.
+        let (sender2, mut receiver2) = mpsc::channel::<Job>(1);
+        let queue2 = SolveQueue {
+            store: store.clone(),
+            sender: sender2,
+        };
+        assert!(queue2.enqueue(key.clone(), test_spot()).await.is_ok());
+        let job = receiver2.recv().await.expect("job should be enqueued");
+        assert_eq!(job.key, key);
     }
 }
