@@ -105,6 +105,10 @@ impl SolutionStore for CountingStore {
     async fn get_or_reserve(&self, key: &str) -> Option<CacheEntry> {
         self.inner.get_or_reserve(key).await
     }
+
+    async fn release_reservation(&self, key: &str) {
+        self.inner.release_reservation(key).await;
+    }
 }
 
 #[tokio::test]

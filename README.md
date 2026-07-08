@@ -185,11 +185,138 @@ flop-rooted solve can take several minutes. See "Concerns" below.
 
 In-process tokio task workers (`SolveQueue`, default 2 workers — "queue
 concurrency 1-2" per ADR-003) pull from a bounded `tokio::mpsc` channel.
-Solutions and in-flight statuses live in an in-memory `HashMap` behind a
-`tokio::sync::RwLock` (`InMemorySolutionStore`). `SolutionStore` is a trait
-(`crates/felt-solver/src/cache.rs`) — a future Phase 2 persistence/object-store
-backend implements the same trait; v1 ships only the in-memory version and
-loses all state on restart.
+Solutions and in-flight statuses live behind the `SolutionStore` trait
+(`crates/felt-solver/src/cache.rs`), which has two implementations:
+
+- `InMemorySolutionStore` — a `HashMap` behind a `tokio::sync::RwLock`.
+  Loses all state on restart. Used whenever `SOLVER_DATA_DIR` is unset.
+- `DiskSolutionStore` (`crates/felt-solver/src/persistence.rs`) — the same
+  in-memory map, mirrored to disk. Used whenever `SOLVER_DATA_DIR` is set.
+  See "Persistence" below.
+
+`SolveQueue::enqueue` uses a non-blocking `try_send` against the bounded
+channel; on failure (queue full or closed) it releases any `Pending(Queued)`
+reservation it was holding for that key via
+`SolutionStore::release_reservation`, so a retried request re-reserves and
+re-enqueues instead of being wedged at `Pending(Queued)` forever with no
+worker ever going to pick it up.
+
+## Persistence
+
+Set `SOLVER_DATA_DIR=/path/to/dir` (unset by default) to persist solved
+results to disk behind the same `SolutionStore` trait seam, using
+`DiskSolutionStore`:
+
+```sh
+SOLVER_DATA_DIR=./data cargo run
+```
+
+Layout under `SOLVER_DATA_DIR`:
+
+```text
+<data_dir>/
+  solutions/<key>.json   one file per terminal (Done/Failed) entry,
+                         content-addressed by the solve key (see key.rs)
+  index.json             key -> {"status": "done"|"failed"}, a small summary
+                         used for fast startup loading and for the batch
+                         CLI's resumability check without re-reading every
+                         solution file
+```
+
+- **Loaded at startup**: opening a `DiskSolutionStore` reads `index.json`
+  plus every solution file it references into an in-memory map, which then
+  serves all reads exactly like `InMemorySolutionStore` — no disk I/O is on
+  the hot read path.
+- **Written on solve completion**: every `SolutionStore::set` call persists
+  content-addressed to `solutions/<key>.json` plus updates `index.json`
+  (write-to-temp-file-then-rename, so a crash mid-write never leaves a
+  half-written file behind). The `index.json` read-modify-write is
+  serialized behind an internal lock, so two workers finishing solves at the
+  same instant (`SolveQueue` runs `DEFAULT_WORKERS = 2` by default) can't
+  race and silently drop one key's index entry.
+- **`Pending` entries are never persisted.** A `Pending` reservation is
+  inherently in-process/transient — no worker survives a restart to finish
+  it, so writing it to disk would just resurrect a stale, unsolvable
+  reservation on every future startup (a disk-level version of the wedge
+  described above). This means a spot that was mid-solve when the process
+  was killed is simply retried from scratch on the next run/request, never
+  stuck.
+- **Unset `SOLVER_DATA_DIR`** (default): current in-memory-only behavior,
+  unchanged.
+
+## Batch solve CLI
+
+`felt-solver batch` is the Solve Library seeder (master plan §4.2): given a
+JSON list of `Spot`s, it solves each within the memory budget and persists
+results to a `SOLVER_DATA_DIR`-style disk store, so the same directory can
+later back a running server (or be re-run to keep filling it in).
+
+```sh
+cargo run --release -- batch \
+  --configs examples/batch_seed_srp_btnvbb_20bb.json \
+  --data-dir ./data
+# or, against a built binary:
+felt-solver batch --configs <file> --data-dir <dir> [--mem-budget-bytes N]
+```
+
+- `--configs <file>`: a JSON array; each entry is a `Spot`'s fields
+  (`variant`, `pot_type`, `position_pair`, `stack_bucket_bb`, `board`,
+  `line`, `tree_config_version`) plus an optional `"label"` string used only
+  for progress/log lines (not part of the solve key).
+- `--data-dir <dir>`: where results are persisted — the same layout
+  `DiskSolutionStore`/`SOLVER_DATA_DIR` uses (`solutions/<key>.json` +
+  `index.json`).
+- `--mem-budget-bytes <n>` (optional): defaults to `SOLVER_MEM_BUDGET_BYTES`
+  if set, else the same 4 GiB default the server uses.
+
+**Resumable**: on every run, a config whose solve key is already present on
+disk (`Done` or `Failed`) is skipped without re-solving — safe to Ctrl-C and
+re-run, or run repeatedly as a cron job to keep growing the library.
+Over-budget spots are the one exception: they are **not** persisted at all
+(see "Budget posture" below), so they are retried, not skipped, on the next
+run.
+
+At the end of a run it prints a summary:
+
+```text
+batch complete: 20 total, 18 solved, 0 already-present (resumed), 2 skipped (over budget), 0 failed
+wall time: 842.10s
+exploitability_pct_pot over 18 newly-solved spot(s): min=0.0021 max=0.2980 mean=0.1104
+```
+
+The process exits non-zero if any spot hard-`Failed` (validation error,
+unplayable line, internal solver error) — over-budget skips and successful
+resumes do not affect the exit code.
+
+### Budget posture (ADR-003)
+
+Per ADR-003's "reject rather than silently downgrade further or OOM"
+posture, a spot that measures over `--mem-budget-bytes` (after the one
+documented flop-bet-menu fallback — see "tree_config_version=1" above) is
+**skipped with a log line**, not treated as a permanent failure:
+
+- It is **not** written to `solutions/<key>.json` or `index.json` — an
+  over-budget verdict today may become solvable under a larger future
+  budget, narrower real ranges (Phase 2), or a new `tree_config_version`, so
+  it must not be permanently recorded as unsolvable.
+- It **is** counted in the run summary's `skipped (over budget)` bucket and
+  logged (`tracing::warn!`) with the measured vs. budget byte counts.
+- It will be attempted again (not skipped as already-present) on every
+  future run against the same `--data-dir`, until either the budget is
+  raised or the spot becomes cheaper to solve.
+
+### Example seed set
+
+[`examples/batch_seed_srp_btnvbb_20bb.json`](examples/batch_seed_srp_btnvbb_20bb.json)
+is a small, honest example seed set: 20 distinct flop-rooted boards, all SRP
+BTNvBB at the **20bb** stack bucket — the one flop-rooted bucket that fits
+comfortably under the 4 GB default budget with the v1 placeholder ranges
+(see "Observed solve timings" above: ~1.58 GB measured at 20bb vs. 4.60+ GB
+at 60bb/100bb/150bb). It exists to document the pattern, not to seed the
+full library: generating the complete Solve Library (all 1,755 canonical
+flop classes × every position pair × every stack bucket × pot type) is
+Phase 2's full job, done from the private monorepo's canonicalization layer
+feeding this same `--configs` shape at scale.
 
 ## Running locally
 
@@ -197,13 +324,15 @@ loses all state on restart.
 export PATH="$HOME/.cargo/bin:$PATH"   # if rustup-installed cargo isn't already on PATH
 cd crates/felt-solver
 cargo run
-# or: SOLVER_MEM_BUDGET_BYTES=2147483648 PORT=9090 cargo run
+# or: SOLVER_MEM_BUDGET_BYTES=2147483648 PORT=9090 SOLVER_DATA_DIR=./data cargo run
 ```
 
 Environment variables:
 - `SOLVER_MEM_BUDGET_BYTES` (default `4294967296`, i.e. 4 GiB): compressed
   memory budget enforced after tree construction.
 - `PORT` (default `8080`): HTTP listen port.
+- `SOLVER_DATA_DIR` (default unset, i.e. in-memory only): directory for
+  disk-backed persistence — see "Persistence" above.
 - `RUST_LOG` / standard `tracing-subscriber` env filter (default `info`).
 
 ```sh
@@ -229,6 +358,22 @@ cargo test -p felt-solver
   matrix (bad `position_pair`, unknown stack bucket, malformed board, bad
   line grammar, unknown `tree_config_version`), and solve-key determinism
   (same Spot → same key; field-order-permuted JSON → same key).
+- **Cache wedge fix** (`src/cache.rs`): reproduces the bounded-queue-full
+  enqueue failure and confirms the reservation is released so a retry can
+  re-reserve, plus that a subsequent enqueue against a healthy queue then
+  succeeds.
+- **Persistence** (`src/persistence.rs`): round-trips a `Done`/`Failed`
+  entry through a simulated process restart (drop the store, `open()` a
+  fresh one against the same directory), confirms `Pending` never survives
+  a restart, checks the on-disk content-addressed file + index shape
+  directly, and fires many concurrent `set` calls (matching `SolveQueue`'s
+  multiple workers finishing solves around the same time) to confirm no
+  key's `index.json` entry is lost to a write race.
+- **Batch** (`src/batch.rs`): solves a small batch and checks persistence,
+  confirms a second run against the same `--data-dir` skips (resumes)
+  already-solved keys instead of re-solving, and confirms an over-budget
+  spot is skipped-not-failed and left unpersisted. Uses turn/river-rooted
+  tiny spots to stay fast, same rationale as the integration test below.
 - **Integration test** (`tests/integration.rs`): spins up the real Axum
   server on an ephemeral port, POSTs a small **turn-rooted** spot (see below
   for why not flop-rooted), polls `/solution/{key}` to completion, and
@@ -268,18 +413,21 @@ clippy -D warnings`, `cargo test`.
 
 ```
 crates/felt-solver/src/
-  main.rs     entrypoint: env config, listener, router
-  lib.rs      module declarations + shared constants
-  routes.rs   Axum handlers for /solve, /solution/{key}, /healthz
-  spot.rs     Spot type + full contract validation (422 matrix)
-  key.rs      canonical serialization + sha256 solve key
-  solve.rs    tree_config_version=1 construction, memory budget, CFR solve,
-              line-walking, Solution shaping
-  cache.rs    SolutionStore trait + in-memory impl, bounded solve queue
-  ranges.rs   v1 hardcoded placeholder ranges
-  error.rs    shared HTTP error body shape
+  main.rs         entrypoint + CLI: server (default) or `batch` subcommand
+  lib.rs          module declarations + shared constants
+  routes.rs       Axum handlers for /solve, /solution/{key}, /healthz
+  spot.rs         Spot type + full contract validation (422 matrix)
+  key.rs          canonical serialization + sha256 solve key
+  solve.rs        tree_config_version=1 construction, memory budget, CFR
+                  solve, line-walking, Solution shaping
+  cache.rs        SolutionStore trait + in-memory impl, bounded solve queue
+  persistence.rs  disk-backed SolutionStore (SOLVER_DATA_DIR)
+  batch.rs        batch solve CLI logic (Solve Library seeder, §4.2)
+  ranges.rs       v1 hardcoded placeholder ranges
+  error.rs        shared HTTP error body shape
 vendor/postflop-solver/   pinned + patched postflop-solver fork (own crate)
 api/solver_api.yaml       mirrored OpenAPI contract
+examples/                 example batch --configs files
 ```
 
 ## Concerns / open questions for the contract owner

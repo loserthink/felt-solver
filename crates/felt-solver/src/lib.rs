@@ -1,6 +1,8 @@
+pub mod batch;
 pub mod cache;
 pub mod error;
 pub mod key;
+pub mod persistence;
 pub mod ranges;
 pub mod routes;
 pub mod solve;

@@ -8,7 +8,7 @@ use postflop_solver::{
     card_from_str, flop_from_str, solve as run_cfr, Action, BetSizeOptions, BoardState, CardConfig,
     PostFlopGame, Range, TreeConfig,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ranges::{AGGRESSOR_RANGE, DEFENDER_RANGE};
 use crate::spot::Spot;
@@ -28,7 +28,7 @@ const MAX_ITERATIONS: u32 = 1000;
 pub const SOLVER_VERSION: &str =
     "postflop-solver@9d1509fe5077d019825f833eed04b16d342dfda1+felt-patches-1";
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Solution {
     pub key: String,
     pub tree_config_version: u32,
