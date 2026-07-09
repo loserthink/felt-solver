@@ -181,6 +181,85 @@ measured at ~220-300ms regardless of combo count (iteration cost is driven by
 tree/chance-node structure, not range size) — a full 1000-iteration
 flop-rooted solve can take several minutes. See "Concerns" below.
 
+## Threading
+
+`postflop-solver`'s CFR loop parallelizes internally via rayon (`for_each_child`
+in the vendored `utility.rs`/`solver.rs`: sibling actions at a node fan out via
+`into_par_iter().for_each(...)`, gated per-node by `enable_parallelization()`,
+which is `true` until the river card is dealt). **This has always been true**
+— the `rayon` feature is on by default for `postflop-solver`
+(`vendor/postflop-solver/Cargo.toml`: `default = ["rayon"]`) and nothing in
+this workspace ever disabled it, so every solve has run multithreaded against
+rayon's default global pool (sized to all logical cores) since day one, not
+just since `--threads`/`SOLVER_THREADS` were added. What was missing was
+explicit, per-invocation *control* over that pool's size — `crates/felt-solver/src/threads.rs`
+adds it:
+
+- **Batch CLI** (`felt-solver batch --threads N`, master plan §4.2 Solve
+  Library precompute): defaults to this machine's available parallelism
+  (`std::thread::available_parallelism()` — physical core count on non-SMT
+  hardware such as Apple Silicon). Batch runs are dedicated/unattended jobs
+  on a build machine, so using every core by default is the right posture.
+- **HTTP server** (`SOLVER_THREADS` env var, unset by default): unset
+  preserves the server's historical, unconfigured behavior exactly (rayon's
+  default global pool, all logical cores) — this is *not* automatically
+  "conservative," it's "unchanged," per this feature's design brief. Set
+  `SOLVER_THREADS=1` (or any smaller number) to actually constrain a small/
+  shared serving box's per-solve fan-out; master plan §11 sizes the serving
+  box modestly (a $6–15/mo VPS), where an unbounded 12+-thread fan-out per
+  concurrent solve is a real resource-contention risk `DEFAULT_WORKERS = 2`
+  concurrent solves does not otherwise guard against.
+
+A scoped `rayon::ThreadPool` (built fresh per solve, `.install()`-ed only for
+the CFR loop's duration) is used rather than `ThreadPoolBuilder::build_global()`,
+because the global pool can only be configured once per process — the server
+and batch code share one binary and must be able to pick independent (or no)
+thread counts.
+
+### Determinism under `--threads`/`SOLVER_THREADS`
+
+CFR *iterations* are inherently sequential (each depends on the previous
+iteration's regrets/strategy) — thread count only affects the fan-out
+*within* one iteration's tree walk across sibling actions, not the number of
+iterations run or their order.
+
+Measured directly (turn-rooted spot, board `Kd7c2s9h`, 100bb, solved fresh at
+`--threads` 1, 2, 4, and 12): **the output `Solution` was byte-identical
+across all four thread counts** (same sha256 of the persisted solution JSON,
+same `achieved_exploitability` to the full `f32` bit pattern). This is not a
+coincidence of this one spot: the vendored solver's parallel step
+(`solve_recursive`'s per-action fan-out in `solver.rs`) has each parallel
+branch write to its own **disjoint** row of a shared buffer (locked only to
+obtain the mutable slice, not for shared accumulation), and the subsequent
+reduction across actions (`sliceop::sum_slices_f64_uninit`) iterates that
+buffer in a fixed, action-index order via `chunks_exact` — never in
+thread-completion order. So there is no floating-point-accumulation-order
+sensitivity to thread count *in this code path*: rearranging which thread
+computes which action's subtree does not change the order values are later
+summed in.
+
+**Practical implication for the §10.5 / master-plan-§10-item-5 posture**
+("canonical spot set re-solved on solver-version bumps; strategy drift
+beyond tolerance fails CI"): the regression-spot-set comparison's tolerance
+band was never observed to be exercised by thread-count changes in this
+investigation — re-solving the same spot at a different `--threads` value
+produced identical output, not merely output-within-tolerance. This is
+recorded as an empirical observation for the spots and thread counts tested,
+not a proof for every spot/tree shape (in particular, untested here:
+`custom-alloc`, which is off by default; the `river`-dealt subtree, where
+`enable_parallelization()` returns `false` and no parallel fan-out happens at
+all; and the bunching-effect code path (`bunching.rs`), which uses genuinely
+concurrent `AtomicF32`/`AtomicF64` accumulation and is not part of this v1
+solve path — node-locking itself is unaffected, it's a deterministic
+strategy override, not a source of concurrent accumulation). If a future
+spot or code path *does* show
+run-to-run variance under different thread counts, the regression suite's
+existing tolerance-band comparison (not byte-equality) is the correct
+mechanism to absorb it — no CI change is needed to accommodate that
+possibility, only awareness that "byte-identical" is an observed property of
+today's code path, not a guaranteed invariant of multithreaded CFR in
+general.
+
 ## Queue and cache
 
 In-process tokio task workers (`SolveQueue`, default 2 workers — "queue
@@ -268,6 +347,9 @@ felt-solver batch --configs <file> --data-dir <dir> [--mem-budget-bytes N]
   `index.json`).
 - `--mem-budget-bytes <n>` (optional): defaults to `SOLVER_MEM_BUDGET_BYTES`
   if set, else the same 4 GiB default the server uses.
+- `--threads <n>` (optional): size of the rayon pool each spot's CFR loop
+  runs against; defaults to this machine's available parallelism (all
+  cores). See "Threading" above.
 
 **Resumable**: on every run, a config whose solve key is already present on
 disk (`Done` or `Failed`) is skipped without re-solving — safe to Ctrl-C and
@@ -333,6 +415,10 @@ Environment variables:
 - `PORT` (default `8080`): HTTP listen port.
 - `SOLVER_DATA_DIR` (default unset, i.e. in-memory only): directory for
   disk-backed persistence — see "Persistence" above.
+- `SOLVER_THREADS` (default unset, i.e. rayon's default global pool/all
+  logical cores — the server's historical, unconfigured behavior): size of
+  the rayon pool each solve's CFR loop runs against. See "Threading" above
+  for why unset is conservative-by-preservation, not conservative-by-value.
 - `RUST_LOG` / standard `tracing-subscriber` env filter (default `info`).
 
 ```sh

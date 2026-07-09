@@ -105,11 +105,24 @@ pub struct SolveQueue {
 impl SolveQueue {
     /// Spawns `worker_count` in-process tokio worker tasks pulling from a
     /// bounded channel of capacity `queue_capacity`.
+    ///
+    /// `solve_threads` is forwarded to every solve as `solve::solve_spot`'s
+    /// `threads` parameter: `None` (the default the server wires up unless
+    /// `SOLVER_THREADS` is set — see `main.rs`) preserves the historical,
+    /// unconfigured behavior of running against rayon's default global pool
+    /// exactly as before this parameter existed — deliberately *unchanged*,
+    /// not newly conservative-by-value, because the serving box is assumed
+    /// small/shared (master plan §11's VPS-plausible posture) and this
+    /// parameter's job is to make oversized parallel fan-out per request
+    /// *controllable* there (via `SOLVER_THREADS=1` or similar), not to
+    /// silently change what the server already does. See `threads.rs` and
+    /// the README's "Threading" section for the full rationale.
     pub fn spawn(
         store: Arc<dyn SolutionStore>,
         worker_count: usize,
         queue_capacity: usize,
         mem_budget_bytes: u64,
+        solve_threads: Option<usize>,
     ) -> Arc<Self> {
         let (sender, receiver) = mpsc::channel::<Job>(queue_capacity);
         let receiver = Arc::new(tokio::sync::Mutex::new(receiver));
@@ -133,7 +146,7 @@ impl SolveQueue {
                     let key = job.key.clone();
                     let spot = job.spot.clone();
                     let result = tokio::task::spawn_blocking(move || {
-                        crate::solve::solve_spot(&spot, &key, mem_budget_bytes)
+                        crate::solve::solve_spot(&spot, &key, mem_budget_bytes, solve_threads)
                     })
                     .await;
 

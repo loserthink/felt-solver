@@ -19,6 +19,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 clap = { version = "4", features = ["derive"] }
+# Direct (not just transitive-via-postflop-solver) dependency: felt-solver's
+# own code needs `ThreadPoolBuilder`/`current_num_threads` to give the batch
+# CLI and the HTTP server independent, explicit control over the size of the
+# rayon pool postflop-solver's CFR loop parallelizes against (see
+# `src/threads.rs`). Left unpinned to the same "1" major version rayon
+# resolves to transitively so cargo unifies on one copy.
+rayon = "1"
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

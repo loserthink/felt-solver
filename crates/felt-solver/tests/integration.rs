@@ -40,7 +40,7 @@ async fn spawn_server_with_store(store: Arc<dyn SolutionStore>) -> String {
 
     // Generous budget: both the turn-rooted and river-rooted test spots
     // measure well under this.
-    let queue = SolveQueue::spawn(store, 2, 16, 4 * 1024 * 1024 * 1024);
+    let queue = SolveQueue::spawn(store, 2, 16, 4 * 1024 * 1024 * 1024, None);
     let app = routes::router(AppState { queue });
 
     tokio::spawn(async move {
