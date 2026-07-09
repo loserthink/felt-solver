@@ -7,6 +7,7 @@ pub mod ranges;
 pub mod routes;
 pub mod solve;
 pub mod spot;
+pub mod threads;
 
 /// Default in-process memory budget (bytes, compressed storage) enforced
 /// after tree construction, per ADR-003. Overridable via

@@ -124,10 +124,18 @@ pub async fn load_configs(path: &Path) -> std::io::Result<Vec<BatchSpotConfig>> 
 /// Runs a full batch: solves every config not already on disk, persisting
 /// each result as it completes (so a crash partway through loses no prior
 /// progress - the next run resumes from whatever's already on disk).
+///
+/// `threads` sizes the rayon pool each spot's CFR loop runs against (see
+/// `crate::threads`); `None` runs against whatever pool is already current
+/// (rayon's default global pool). The CLI (`main.rs`) always passes
+/// `Some(n)`, defaulting to this machine's full available parallelism -
+/// `None` remains reachable here for direct callers (e.g. tests) that want
+/// the historical unconfigured behavior.
 pub async fn run_batch(
     configs: Vec<BatchSpotConfig>,
     store: &DiskSolutionStore,
     mem_budget_bytes: u64,
+    threads: Option<usize>,
 ) -> BatchSummary {
     let start = Instant::now();
     let mut summary = BatchSummary {
@@ -141,7 +149,7 @@ pub async fn run_batch(
             label_for(&config, &key)
         };
 
-        let outcome = run_one(&config.spot, store, mem_budget_bytes).await;
+        let outcome = run_one(&config.spot, store, mem_budget_bytes, threads).await;
 
         match &outcome {
             SpotOutcome::Solved {
@@ -182,7 +190,12 @@ pub async fn run_batch(
 
 /// Solves (or skips/resumes) a single spot, persisting the result to `store`
 /// on completion. Returns the `SpotOutcome` for the caller's summary.
-async fn run_one(spot: &Spot, store: &DiskSolutionStore, mem_budget_bytes: u64) -> SpotOutcome {
+async fn run_one(
+    spot: &Spot,
+    store: &DiskSolutionStore,
+    mem_budget_bytes: u64,
+    threads: Option<usize>,
+) -> SpotOutcome {
     if let Err(validation_err) = spot::validate(spot) {
         let message = format!("{}: {}", validation_err.field, validation_err.message);
         return SpotOutcome::Failed { message };
@@ -198,11 +211,13 @@ async fn run_one(spot: &Spot, store: &DiskSolutionStore, mem_budget_bytes: u64) 
             // Pending should never be loaded from disk (persistence.rs never
             // persists it), but guard anyway: treat as "not yet resolved,
             // solve now" rather than skipping.
-            CacheEntry::Pending(_) => solve_and_persist(spot, &key, store, mem_budget_bytes).await,
+            CacheEntry::Pending(_) => {
+                solve_and_persist(spot, &key, store, mem_budget_bytes, threads).await
+            }
         };
     }
 
-    solve_and_persist(spot, &key, store, mem_budget_bytes).await
+    solve_and_persist(spot, &key, store, mem_budget_bytes, threads).await
 }
 
 async fn solve_and_persist(
@@ -210,12 +225,14 @@ async fn solve_and_persist(
     key: &str,
     store: &DiskSolutionStore,
     mem_budget_bytes: u64,
+    threads: Option<usize>,
 ) -> SpotOutcome {
     let spot = spot.clone();
     let key_owned = key.to_string();
-    let result =
-        tokio::task::spawn_blocking(move || solve::solve_spot(&spot, &key_owned, mem_budget_bytes))
-            .await;
+    let result = tokio::task::spawn_blocking(move || {
+        solve::solve_spot(&spot, &key_owned, mem_budget_bytes, threads)
+    })
+    .await;
 
     match result {
         Ok(Ok(solution)) => {
@@ -265,10 +282,11 @@ pub async fn run_batch_cli(
     configs_path: &Path,
     data_dir: &Path,
     mem_budget_bytes: u64,
+    threads: Option<usize>,
 ) -> std::io::Result<BatchSummary> {
     let configs = load_configs(configs_path).await?;
     let store = DiskSolutionStore::open(data_dir).await?;
-    Ok(run_batch(configs, &store, mem_budget_bytes).await)
+    Ok(run_batch(configs, &store, mem_budget_bytes, threads).await)
 }
 
 #[cfg(test)]
@@ -311,7 +329,7 @@ mod tests {
             },
         ];
 
-        let summary = run_batch(configs, &store, 4 * 1024 * 1024 * 1024).await;
+        let summary = run_batch(configs, &store, 4 * 1024 * 1024 * 1024, Some(2)).await;
 
         assert_eq!(summary.total, 2);
         assert_eq!(summary.solved, 2);
@@ -338,7 +356,7 @@ mod tests {
         // First run: solves it for real.
         {
             let store = DiskSolutionStore::open(&dir).await.unwrap();
-            let summary = run_batch(configs.clone(), &store, 4 * 1024 * 1024 * 1024).await;
+            let summary = run_batch(configs.clone(), &store, 4 * 1024 * 1024 * 1024, Some(2)).await;
             assert_eq!(summary.solved, 1);
             assert_eq!(summary.already_present, 0);
         }
@@ -347,7 +365,7 @@ mod tests {
         // batch job): must skip via the already-on-disk key, not re-solve.
         {
             let store = DiskSolutionStore::open(&dir).await.unwrap();
-            let summary = run_batch(configs, &store, 4 * 1024 * 1024 * 1024).await;
+            let summary = run_batch(configs, &store, 4 * 1024 * 1024 * 1024, Some(2)).await;
             assert_eq!(
                 summary.solved, 0,
                 "must not re-solve an already-persisted key"
@@ -371,7 +389,7 @@ mod tests {
             spot: spot("Kd7c2s", "", 100),
         }];
 
-        let summary = run_batch(configs, &store, 1024).await;
+        let summary = run_batch(configs, &store, 1024, Some(2)).await;
         assert_eq!(summary.solved, 0);
         assert_eq!(summary.failed, 0);
         assert_eq!(summary.skipped_over_budget, 1);
@@ -396,7 +414,7 @@ mod tests {
             spot: bad,
         }];
 
-        let summary = run_batch(configs, &store, 4 * 1024 * 1024 * 1024).await;
+        let summary = run_batch(configs, &store, 4 * 1024 * 1024 * 1024, Some(2)).await;
         assert_eq!(summary.failed, 1);
         assert_eq!(summary.solved, 0);
         assert!(summary.entries[0].1 == SpotOutcome::Failed {
@@ -414,7 +432,7 @@ mod tests {
             label: Some("river-1".to_string()),
             spot: spot("Kd7c2s9h4d", "", 100),
         }];
-        let summary = run_batch(configs, &store, 4 * 1024 * 1024 * 1024).await;
+        let summary = run_batch(configs, &store, 4 * 1024 * 1024 * 1024, Some(2)).await;
         let rendered = summary.render();
         assert!(rendered.contains("1 solved"));
         assert!(rendered.contains("wall time"));

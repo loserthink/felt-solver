@@ -314,7 +314,20 @@ fn raise_increment_pct(amount: i32, prev_amount: i32, pot: i32) -> f64 {
 /// Solves a `Spot`, enforcing the ADR-003 memory budget.
 ///
 /// `mem_budget_bytes` is the compressed-storage budget (`SOLVER_MEM_BUDGET_BYTES`).
-pub fn solve_spot(spot: &Spot, key: &str, mem_budget_bytes: u64) -> Result<Solution, SolveError> {
+///
+/// `threads` controls the size of the rayon pool the CFR loop's internal
+/// fork-join parallelism (over sibling actions/hand combos at each node —
+/// see `crate::threads`) runs against: `Some(n)` installs a scoped pool of
+/// exactly `n` threads for the duration of the solve; `None` runs against
+/// whatever pool is already current (the process's default global pool,
+/// which rayon sizes to all logical cores) — i.e. the historical, unconfigured
+/// behavior from before this parameter existed.
+pub fn solve_spot(
+    spot: &Spot,
+    key: &str,
+    mem_budget_bytes: u64,
+    threads: Option<usize>,
+) -> Result<Solution, SolveError> {
     let root_state = root_state_for_board(&spot.board).map_err(SolveError::Internal)?;
     let card_config = parse_card_config(spot).map_err(SolveError::Internal)?;
 
@@ -345,7 +358,9 @@ pub fn solve_spot(spot: &Spot, key: &str, mem_budget_bytes: u64) -> Result<Solut
 
     let target_exploitability =
         game.tree_config().starting_pot as f32 * (TARGET_EXPLOITABILITY_PCT_POT / 100.0);
-    let achieved_exploitability = run_cfr(&mut game, MAX_ITERATIONS, target_exploitability, false);
+    let achieved_exploitability = crate::threads::run_with_threads(threads, || {
+        run_cfr(&mut game, MAX_ITERATIONS, target_exploitability, false)
+    });
 
     apply_line(&mut game, &spot.line)?;
 
@@ -444,7 +459,7 @@ mod tests {
         // build; this exercises the "reject with the measured requirement
         // named" path from ADR-003 without needing a genuinely huge solve.
         let s = spot("Kd7c2s", "", 100);
-        let err = solve_spot(&s, "test-key", 1024).unwrap_err();
+        let err = solve_spot(&s, "test-key", 1024, None).unwrap_err();
         match err {
             SolveError::OverBudget {
                 measured_bytes,
@@ -460,7 +475,7 @@ mod tests {
     #[test]
     fn turn_rooted_small_spot_solves_within_budget() {
         let s = spot("Kd7c2s9h", "", 100);
-        let solution = solve_spot(&s, "test-key", 4 * 1024 * 1024 * 1024)
+        let solution = solve_spot(&s, "test-key", 4 * 1024 * 1024 * 1024, None)
             .expect("turn-rooted small spot should solve under the 4GB budget");
 
         assert!(!solution.actions.is_empty());
@@ -479,6 +494,40 @@ mod tests {
     }
 
     #[test]
+    fn explicit_thread_count_solves_correctly_same_as_default_pool() {
+        // Wires `Some(n)` all the way through `solve_spot` -> `threads::run_with_threads`
+        // -> the CFR loop, on a fast turn-rooted spot. Asserts the *shape* of
+        // a valid solution (frequencies sum to ~1, exploitability under
+        // target) rather than pinning exact values here: the point of this
+        // test is "the plumbing works and produces a valid solution," not
+        // pinning a specific number that would make this test brittle to
+        // unrelated solver changes. Separately (see README "Determinism
+        // under --threads"), we measured that this vendored solver's
+        // parallel step happens to be thread-count-invariant in practice
+        // (disjoint per-action writes, fixed-order reduction) - re-solving
+        // this exact spot at threads 1/2/4/12 produced byte-identical
+        // output. Per ADR-003/§10.5 posture, the regression suite compares
+        // within tolerance, not byte-equality, regardless - that tolerance
+        // is what would absorb any future divergence, not a change made
+        // here.
+        let s = spot("Kd7c2s9h", "", 100);
+        let solution = solve_spot(&s, "test-key", 4 * 1024 * 1024 * 1024, Some(2))
+            .expect("turn-rooted small spot should solve under the 4GB budget with threads=2");
+
+        assert!(!solution.actions.is_empty());
+        assert!(!solution.strategy.is_empty());
+        assert!(solution.exploitability_pct_pot <= 0.3 + 1e-6);
+
+        for (combo, freqs) in &solution.strategy {
+            let sum: f64 = freqs.iter().sum();
+            assert!(
+                (sum - 1.0).abs() < 1e-3,
+                "strategy[{combo}] sums to {sum}, not ~1.0"
+            );
+        }
+    }
+
+    #[test]
     fn unplayable_line_is_reported() {
         // "c" (call) requested at the tree root: no bet has happened yet, so
         // the only actions are check/bet/allin - there is nothing to call.
@@ -486,7 +535,7 @@ mod tests {
         // present, "r" falls back to the all-in action per the documented
         // v1 approximation in `resolve_token`, so it resolves successfully.)
         let s = spot("Kd7c2s9h", "c", 100);
-        let err = solve_spot(&s, "test-key", 4 * 1024 * 1024 * 1024).unwrap_err();
+        let err = solve_spot(&s, "test-key", 4 * 1024 * 1024 * 1024, None).unwrap_err();
         assert!(matches!(err, SolveError::UnplayableLine(_)));
     }
 
@@ -629,7 +678,7 @@ mod tests {
         // would have reported `raise_pct(343, 200)` = round(343/200*100) =
         // "raise_172" instead - a completely different (and wrong) number.
         let s = spot("Kd7c2s9h", "x-b66", 100);
-        let solution = solve_spot(&s, "test-key", 4 * 1024 * 1024 * 1024)
+        let solution = solve_spot(&s, "test-key", 4 * 1024 * 1024 * 1024, None)
             .expect("turn-rooted x-b66 line should resolve to a real decision node");
 
         assert_eq!(

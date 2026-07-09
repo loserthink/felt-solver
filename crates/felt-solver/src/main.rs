@@ -42,6 +42,23 @@ enum Command {
         /// server uses.
         #[arg(long)]
         mem_budget_bytes: Option<u64>,
+
+        /// Size of the rayon thread pool each solve's CFR loop runs against
+        /// (see `felt_solver::threads`). Defaults to this machine's
+        /// available parallelism (`std::thread::available_parallelism()`,
+        /// physical core count on non-SMT hardware such as Apple Silicon) -
+        /// i.e. batch mode uses every core by default, since Solve Library
+        /// precompute runs are dedicated/unattended jobs on a build machine,
+        /// not a shared serving box. This was *already* rayon's own default
+        /// behavior before this flag existed (the `rayon` feature is on by
+        /// default for the vendored solver and nothing previously
+        /// constrained its global pool) - `--threads` makes that choice
+        /// explicit and overridable per run instead of an unconfigured
+        /// implicit default. Pass `--threads 1` for an effectively
+        /// single-threaded run (e.g. to isolate a timing/CPU-contention
+        /// question on a shared machine).
+        #[arg(long)]
+        threads: Option<usize>,
     },
 }
 
@@ -50,6 +67,19 @@ fn mem_budget_from_env() -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_MEM_BUDGET_BYTES)
+}
+
+/// The server's solve-thread override, read from `SOLVER_THREADS`. Unset
+/// (`None`) by default - deliberately conservative, since the serving box is
+/// assumed small/shared (master plan §11); this preserves the exact behavior
+/// the server had before `--threads`/`SOLVER_THREADS` existed (every solve
+/// runs against rayon's default global pool, sized to all logical cores the
+/// first time it's touched). Set `SOLVER_THREADS=1` to actually constrain a
+/// small serving box to one thread per solve, or any other explicit size.
+fn solver_threads_from_env() -> Option<usize> {
+    std::env::var("SOLVER_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
 }
 
 #[tokio::main]
@@ -68,11 +98,13 @@ async fn main() {
             configs,
             data_dir,
             mem_budget_bytes,
+            threads,
         }) => {
             run_batch_command(
                 configs,
                 data_dir,
                 mem_budget_bytes.unwrap_or_else(mem_budget_from_env),
+                threads.unwrap_or_else(felt_solver::threads::default_batch_threads),
             )
             .await
         }
@@ -80,15 +112,23 @@ async fn main() {
     }
 }
 
-async fn run_batch_command(configs: PathBuf, data_dir: PathBuf, mem_budget_bytes: u64) {
+async fn run_batch_command(
+    configs: PathBuf,
+    data_dir: PathBuf,
+    mem_budget_bytes: u64,
+    threads: usize,
+) {
     tracing::info!(
         configs = %configs.display(),
         data_dir = %data_dir.display(),
         mem_budget_bytes,
+        threads,
         "felt-solver batch starting"
     );
 
-    match felt_solver::batch::run_batch_cli(&configs, &data_dir, mem_budget_bytes).await {
+    match felt_solver::batch::run_batch_cli(&configs, &data_dir, mem_budget_bytes, Some(threads))
+        .await
+    {
         Ok(summary) => {
             print!("{}", summary.render());
             if summary.failed > 0 {
@@ -104,6 +144,7 @@ async fn run_batch_command(configs: PathBuf, data_dir: PathBuf, mem_budget_bytes
 
 async fn run_server() {
     let mem_budget_bytes = mem_budget_from_env();
+    let solve_threads = solver_threads_from_env();
 
     let port: u16 = std::env::var("PORT")
         .ok()
@@ -131,12 +172,13 @@ async fn run_server() {
         DEFAULT_WORKERS,
         DEFAULT_QUEUE_CAPACITY,
         mem_budget_bytes,
+        solve_threads,
     );
 
     let app = routes::router(AppState { queue });
 
     let addr = format!("0.0.0.0:{port}");
-    tracing::info!(%addr, mem_budget_bytes, persistence = data_dir.is_some(), "felt-solver starting");
+    tracing::info!(%addr, mem_budget_bytes, solve_threads = ?solve_threads, persistence = data_dir.is_some(), "felt-solver starting");
 
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
